@@ -1,0 +1,193 @@
+install.packages
+library(sf)
+library(terra)
+library(spgwr)
+library(GWmodel)
+library(patchwork)
+library(tidyverse)
+library(exactextractr)
+# 把所有tif文件和shp文件都放入同一个文件夹中
+# 栅格数据命名格式为FP2020.tif或者WY_2020.tif,子流域或渔网命名无要求
+# 设置工作空间，修改为自己的路径("C:/your/path/here")
+
+setwd("D:/2000gwr")
+
+########################################################
+###########只有数据没有对齐才执行这个步骤###############
+########################################################
+
+# 读取参考栅格，把所有栅格数据都对齐到这个栅格上
+# 修改成自己的文件名（此文件也要在文件夹中）
+rast("CS2000.tif") -> ref
+
+# 获取文件列表，如果修改年份(pattern = "2020.tif$"，此处为提取所有2020年的tif文件)
+list.files(pattern = ".tif$", full.names = TRUE) -> files
+
+# 使用walk进行批量处理
+walk(files, function(file) {
+  rast(file) -> es
+  project(es,ref) |> 
+    crop(ref,mask=TRUE) |> 
+    writeRaster(filename = file, overwrite = TRUE)
+}, .progress = TRUE)
+
+########################################################
+################把数据读取到shp文件上###################
+########################################################
+
+# 读取渔网或者子流域/行政区域数据
+yjq <- read_sf("wjship.shp")
+# 读取栅格数据
+es_raster <- rast(files)
+# 修改变量名称
+names(es_raster) <- str_extract(basename(files), "[^/]+(?=\\.)")
+# 提取所有生态系统服务
+ESs_df <- exactextractr::exact_extract(es_raster, yjq, "mean")
+# es_df <- terra::zonal(es_raster, yjq, mean)
+# 数据连接
+es_df <- cbind(yjq, ESs_df)
+# 写出数据shp
+write_sf(es_df, "GWR.shp", overwrite = TRUE)
+########################################################
+#######################地理加权回归#####################
+########################################################
+# 读取shp根据不同尺度，可以分为像元/小流域（行政区）尺度
+GWR <- read_sf("GWR.shp")
+
+# 剔除NA的渔网或者子流域 根据年份调整变量名称！
+GWR <- GWR |> 
+  dplyr::filter(if_all(everything(), ~ !is.na(.))) %>% 
+  rename(CS2000 = m_CS200, WY2000 = m_WY200, FP2000 = m_FP200, HQ2000 = m_HQ200, SR2000 = m_SR200)
+# 对两个变量标准化,修改列数，选择因变量和自变量两列
+GWR[,2:6] <- scale(st_drop_geometry(GWR)[,2:6])
+
+# 展示GWR的表头信息
+GWR |> 
+  head()
+
+# 转化为Spatial格式
+GWR |> 
+  as("Spatial") -> GWR
+
+# 检查数据集中的变量
+print(names(GWR))
+# 批处理过程
+gwrpro <- function(year){
+  tryCatch({
+    formula <- as.formula(paste0("CS", year, " ~ FP", year))
+    bw_CSFP <- bw.gwr(formula, data = GWR)
+    gwr_CSFP <- gwr.basic(formula, data = GWR, bw = bw_CSFP)
+    gwr.write(gwr_CSFP, fn = paste0("CS_FP", year))
+    vect(paste0("CS_FP", year, ".shp")) |>
+      rasterize(ref, paste0("FP", year)) -> CS_FP
+    CS_FP[is.na(CS_FP)] <- 0
+    CS_FP |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("CS_FP", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("CS", year, " ~ HQ", year))
+    bw_CSHQ <- bw.gwr(formula, data = GWR)
+    gwr_CSHQ <- gwr.basic(formula, data = GWR, bw = bw_CSHQ)
+    gwr.write(gwr_CSHQ, fn = paste0("CS_HQ", year))
+    vect(paste0("CS_HQ", year, ".shp")) |>
+      rasterize(ref, paste0("HQ", year)) -> CS_HQ
+    CS_HQ[is.na(CS_HQ)] <- 0
+    CS_HQ |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("CS_HQ", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("CS", year, " ~ SR", year))
+    bw_CSSR <- bw.gwr(formula, data = GWR)
+    gwr_CSSR <- gwr.basic(formula, data = GWR, bw = bw_CSSR)
+    gwr.write(gwr_CSSR, fn = paste0("CS_SR", year))
+    vect(paste0("CS_SR", year, ".shp")) |> 
+      rasterize(ref, paste0("SR", year)) -> CS_SR
+    CS_SR[is.na(CS_SR)] <- 0
+    CS_SR |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("CS_SR", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("CS", year, " ~ WY", year))
+    bw_CSWY <- bw.gwr(formula, data = GWR)
+    gwr_CSWY <- gwr.basic(formula, data = GWR, bw = bw_CSWY)
+    gwr.write(gwr_CSWY, fn = paste0("CS_WY", year))
+    vect(paste0("CS_WY", year, ".shp")) |>
+      rasterize(ref, paste0("WY", year)) -> CS_WY
+    CS_WY[is.na(CS_WY)] <- 0
+    CS_WY |>
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("CS_WY", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("FP", year, " ~ HQ", year))
+    bw_FPHQ <- bw.gwr(formula, data = GWR)
+    gwr_FPHQ <- gwr.basic(formula, data = GWR, bw = bw_FPHQ)
+    gwr.write(gwr_FPHQ, fn = paste0("FP_HQ", year))
+    vect(paste0("FP_HQ", year, ".shp")) |>
+      rasterize(ref, paste0("HQ", year)) -> FP_HQ
+    FP_HQ[is.na(FP_HQ)] <- 0
+    FP_HQ |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("FP_HQ", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("FP", year, " ~ SR", year))
+    bw_FPSR <- bw.gwr(formula, data = GWR)
+    gwr_FPSR <- gwr.basic(formula, data = GWR, bw = bw_FPSR)
+    gwr.write(gwr_FPSR, fn = paste0("FP_SR", year))
+    vect(paste0("FP_SR", year, ".shp")) |>
+      rasterize(ref, paste0("SR", year)) -> FP_SR
+    FP_SR[is.na(FP_SR)] <- 0
+    FP_SR |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("FP_SR", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("FP", year, " ~ WY", year))
+    bw_FPWY <- bw.gwr(formula, data = GWR)
+    gwr_FPWY <- gwr.basic(formula, data = GWR, bw = bw_FPWY)
+    gwr.write(gwr_FPWY, fn = paste0("FP_WY", year))
+    vect(paste0("FP_WY", year, ".shp")) |>
+      rasterize(ref, paste0("WY", year)) -> FP_WY
+    FP_WY[is.na(FP_WY)] <- 0
+    FP_WY |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("FP_WY", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("HQ", year, " ~ SR", year))
+    bw_HQSR <- bw.gwr(formula, data = GWR)
+    gwr_HQSR <- gwr.basic(formula, data = GWR, bw = bw_HQSR)
+    gwr.write(gwr_HQSR, fn = paste0("HQ_SR", year))
+    vect(paste0("HQ_SR", year, ".shp")) |>
+      rasterize(ref, paste0("SR", year)) -> HQ_SR
+    HQ_SR[is.na(HQ_SR)] <- 0
+    HQ_SR |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("HQ_SR", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("HQ", year, " ~ WY", year))
+    bw_HQWY <- bw.gwr(formula, data = GWR)
+    gwr_HQWY <- gwr.basic(formula, data = GWR, bw = bw_HQWY)
+    gwr.write(gwr_HQWY, fn = paste0("HQ_WY", year))
+    vect(paste0("HQ_WY", year, ".shp")) |>
+      rasterize(ref, paste0("WY", year)) -> HQ_WY
+    HQ_WY[is.na(HQ_WY)] <- 0
+    HQ_WY |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("HQ_WY", year, ".tif"), overwrite = TRUE)
+    
+    formula <- as.formula(paste0("SR", year, " ~ WY", year))
+    bw_SRWY <- bw.gwr(formula, data = GWR)
+    gwr_SRWY <- gwr.basic(formula, data = GWR, bw = bw_SRWY)
+    gwr.write(gwr_SRWY, fn = paste0("SR_WY", year))
+    vect(paste0("SR_WY", year, ".shp")) |>
+      rasterize(ref, paste0("WY", year)) -> SR_WY
+    SR_WY[is.na(SR_WY)] <- 0
+    SR_WY |> 
+      crop(ref, mask = TRUE) |>
+      writeRaster(paste0("SR_WY", year, ".tif"), overwrite = TRUE)
+  },
+  error = function(e) {
+    cat("Error occurred in year", year, ": ", e$message, "\n")
+  })
+}
+
+
+walk(seq(1990,2020, by = 10), gwrpro, .progress = TRUE)
